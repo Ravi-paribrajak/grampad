@@ -146,6 +146,13 @@ extern "C" fn on_touch(_: Device, touches: *const Touch, n: c_int, _: f64, _: c_
             });
         }
         s.grams = total;
+        // On macOS 27 MTDeviceSupportsForce can say no for a Force Touch
+        // trackpad. A firm contact reporting tens of grams is stronger
+        // evidence than that capability bit.
+        if s.force == Force::No && grams > 25.0 {
+            s.force = Force::Yes;
+            s.facts = vec!["Force sensor: yes, contact frames report grams".into()];
+        }
         s.last_frame = Some(Instant::now());
         s.frames += 1;
     }
@@ -177,7 +184,11 @@ extern "C" fn on_force(_: Device, f: *const ForceCentroid, _: *mut c_void) {
 }
 
 struct Api {
-    create: unsafe extern "C" fn() -> Device,
+    create_default: Option<unsafe extern "C" fn() -> Device>,
+    create_list: Option<unsafe extern "C" fn() -> *const c_void>,
+    array_count: Option<unsafe extern "C" fn(*const c_void) -> isize>,
+    array_value: Option<unsafe extern "C" fn(*const c_void, isize) -> *const c_void>,
+    is_built_in: Option<unsafe extern "C" fn(Device) -> bool>,
     start: unsafe extern "C" fn(Device, c_int) -> c_int,
     running: Option<unsafe extern "C" fn(Device) -> bool>,
     supports_force: Option<unsafe extern "C" fn(Device) -> bool>,
@@ -198,8 +209,29 @@ unsafe fn load() -> Option<Api> {
             (!p.is_null()).then(|| std::mem::transmute(p))
         }};
     }
+    // CFArray accessors live in CoreFoundation, which is already loaded by the
+    // application, but resolve them explicitly so a missing symbol is not fatal.
+    let cf = libc::dlopen(
+        c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr()
+            as *const c_char,
+        libc::RTLD_LAZY,
+    );
+    macro_rules! cf_sym {
+        ($n:literal) => {{
+            if cf.is_null() {
+                None
+            } else {
+                let p = libc::dlsym(cf, $n.as_ptr() as *const c_char);
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            }
+        }};
+    }
     Some(Api {
-        create: sym!(c"MTDeviceCreateDefault")?,
+        create_default: sym!(c"MTDeviceCreateDefault"),
+        create_list: sym!(c"MTDeviceCreateList"),
+        array_count: cf_sym!(c"CFArrayGetCount"),
+        array_value: cf_sym!(c"CFArrayGetValueAtIndex"),
+        is_built_in: sym!(c"MTDeviceIsBuiltIn"),
         start: sym!(c"MTDeviceStart")?,
         on_touch: sym!(c"MTRegisterContactFrameCallback")?,
         running: sym!(c"MTDeviceIsRunning"),
@@ -223,21 +255,100 @@ pub fn start(link: Link, wake: Arc<dyn Fn() + Send + Sync>) {
         let Some(api) = load() else {
             return fail(Force::NoPad, "This version of macOS no longer lets apps open the trackpad driver.");
         };
-        let mut dev = (api.create)();
-        while dev.is_null() {
-            fail(Force::NoPad, "No trackpad found. Connect one and it will show up here.");
-            std::thread::sleep(Duration::from_secs(2));
-            dev = (api.create)();
-        }
-        let has_force = api.supports_force.is_some_and(|f| f(dev));
-        (api.on_touch)(dev, on_touch);
-        let plate = has_force && api.on_force.is_some_and(|f| f(dev, on_force));
-        (api.start)(dev, 0);
 
+        // macOS 27 can return a default device that never delivers contact
+        // frames for the built-in trackpad. Enumerate every multitouch device
+        // instead, as other macOS 27 trackpad tools do, and keep the CFArray
+        // alive for the life of the process because it owns the device refs.
+        let mut devices: Vec<Device> = Vec::new();
+        if let (Some(create_list), Some(array_count), Some(array_value)) =
+            (api.create_list, api.array_count, api.array_value)
+        {
+            let list = create_list();
+            if !list.is_null() {
+                for i in 0..array_count(list) {
+                    let dev = array_value(list, i) as Device;
+                    if !dev.is_null() && !devices.contains(&dev) {
+                        devices.push(dev);
+                    }
+                }
+            }
+        }
+        if devices.is_empty() {
+            if let Some(create_default) = api.create_default {
+                let dev = create_default();
+                if !dev.is_null() {
+                    devices.push(dev);
+                }
+            }
+        }
+        if devices.is_empty() {
+            return fail(Force::NoPad, "No trackpad found. Connect one and it will show up here.");
+        }
+
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            dev: Device,
+            width: c_int,
+            height: c_int,
+            built_in: bool,
+            force: bool,
+        }
+        let mut candidates: Vec<Candidate> = devices
+            .into_iter()
+            .map(|dev| {
+                let (mut width, mut height) = (0, 0);
+                if !api.surface.is_some_and(|f| f(dev, &mut width, &mut height) == 0) {
+                    width = 0;
+                    height = 0;
+                }
+                Candidate {
+                    dev,
+                    width,
+                    height,
+                    built_in: api.is_built_in.is_some_and(|f| f(dev)),
+                    force: api.supports_force.is_some_and(|f| f(dev)),
+                }
+            })
+            .collect();
+
+        // A Magic Mouse and a Touch Bar are multitouch devices too. Prefer a
+        // built-in or trackpad-sized landscape surface; if the driver gives
+        // no dimensions, keep every device rather than guessing wrong.
+        let sized: Vec<Candidate> = candidates
+            .iter()
+            .copied()
+            .filter(|c| c.built_in || (c.width >= 8000 && c.height >= 5000 && c.width > c.height))
+            .collect();
+        if !sized.is_empty() {
+            candidates = sized;
+        }
+        candidates.sort_by_key(|c| (!c.built_in, !c.force, -(c.width as i64 * c.height as i64)));
+
+        let mut plate = false;
+        for candidate in &candidates {
+            (api.on_touch)(candidate.dev, on_touch);
+            if candidate.force {
+                plate |= api.on_force.is_some_and(|f| f(candidate.dev, on_force));
+            }
+            (api.start)(candidate.dev, 0);
+            if log {
+                println!(
+                    "device built_in={} force={} surface={}x{} running={}",
+                    candidate.built_in,
+                    candidate.force,
+                    candidate.width,
+                    candidate.height,
+                    api.running.is_some_and(|f| f(candidate.dev))
+                );
+            }
+        }
+
+        let best = candidates[0];
+        let has_force = candidates.iter().any(|c| c.force);
         let mut facts = Vec::new();
-        let (mut w, mut h) = (0, 0);
-        if api.surface.is_some_and(|f| f(dev, &mut w, &mut h) == 0) && w > 0 && h > 0 {
-            facts.push(format!("Surface: {:.0} x {:.0} mm", w as f32 / 100.0, h as f32 / 100.0));
+        if best.width > 0 && best.height > 0 {
+            facts.push(format!("Surface: {:.0} x {:.0} mm", best.width as f32 / 100.0, best.height as f32 / 100.0));
         }
         if has_force {
             facts.push("Force sensor: yes, the driver reports grams".into());
@@ -252,16 +363,18 @@ pub fn start(link: Link, wake: Arc<dyn Fn() + Send + Sync>) {
             let mut s = link.lock().unwrap();
             s.force = if has_force { Force::Yes } else { Force::No };
             s.facts = facts;
-            if w > 0 && h > 0 {
-                s.aspect = w as f32 / h as f32;
+            if best.width > 0 && best.height > 0 {
+                s.aspect = best.width as f32 / best.height as f32;
             }
         }
         wake();
-        // The driver stops across sleep; bring it back.
+        // The driver stops across sleep; bring every candidate back.
         loop {
             std::thread::sleep(Duration::from_secs(2));
-            if api.running.is_some_and(|f| !f(dev)) {
-                (api.start)(dev, 0);
+            for candidate in &candidates {
+                if api.running.is_some_and(|f| !f(candidate.dev)) {
+                    (api.start)(candidate.dev, 0);
+                }
             }
         }
     });
